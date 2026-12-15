@@ -1,0 +1,18 @@
+[project]
+name = "ekidenai-synthetic"
+version = "1.0.0"
+description = "Synthetic runner dataset (fictional athletes) with the same schema as the EKIDEN.AI research dataset"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10", "pyarrow>=14"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pandas>=2"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["ekidenai_synthetic"]
