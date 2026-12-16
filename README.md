@@ -15,7 +15,7 @@ A year of training data from **200 fictional runners**: workouts, laps, per-seco
 | Athletes | 200 (`S0001` … `S0200`) |
 | Period | 2025-12-01 to 2026-11-30 (local dates; `start_time` is UTC) |
 | Rows | 20,178 activities · 19,116 runs with a FIT file · 191,927 laps · 58.2 million per-second records · 123 races |
-| Size | about 640 MB of Parquet |
+| Size | about 625 MB of Parquet |
 | Version | 2.0.0 |
 
 ## Get the data
@@ -33,9 +33,10 @@ python -m ekidenai_synthetic --out data --athletes 200 --seed 42
 
 ## Versions
 
-| | v2.0.0 (current) | v1.0.0 |
+| | [v2.0.0](https://github.com/aix-sc/ekidenai-synthetic/releases/tag/v2.0.0) (current) | [v1.0.0](https://github.com/aix-sc/ekidenai-synthetic/releases/tag/v1.0.0) |
 | --- | --- | --- |
 | Athletes | 200 | 100 |
+| Download | about 625 MB | about 765 MB |
 | Distributions | calibrated to aggregates of the real data | set by hand |
 | Active period | most athletes a few months, about a third all year | every athlete all year |
 | Profiles and personal bests | often missing, as in the real data | mostly filled in |
