@@ -87,3 +87,22 @@ def test_low_durability_means_more_decoupling():
     dur = {x.athlete_id: x.durability for x in t.truth}
     ids = sorted(med)
     assert np.corrcoef([med[a] for a in ids], [dur[a] for a in ids])[0, 1] < -0.4
+
+
+def test_athletes_are_active_for_part_of_the_year():
+    t = Tables()
+    for i in range(20):
+        generate_athlete(9, i, t, with_records=False)
+    for x in t.truth:
+        days = {s["start_time"].date() for s in t.fit_sessions if s["athlete_id"] == x.athlete_id}
+        if days:
+            assert (max(days) - min(days)).days <= x.active_days + 1
+    assert min(x.active_days for x in t.truth) < 140 and max(x.active_days for x in t.truth) > 190
+
+
+def test_profiles_are_often_incomplete():
+    t = Tables()
+    for i in range(60):
+        generate_athlete(9, i, t, with_records=False)
+    assert 0.15 < np.mean([a["gender"] is None for a in t.athletes]) < 0.6
+    assert np.mean([a["pb_5k_sec"] is None for a in t.athletes]) > 0.6

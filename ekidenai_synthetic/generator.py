@@ -3,6 +3,9 @@
 Every value comes from rules and random draws in this file. No real athlete's data is read or copied.
 Each athlete has hidden "true" parameters (written to _truth); everything observable is derived from them,
 with noise and some deliberate data-quality problems, so students can try to recover the truth.
+
+Version 2 calibrates the distributions to aggregate statistics of the EKIDEN.AI research dataset
+(groups of at least 10 athletes; see calibration/README.md). No individual's data is used.
 """
 
 from __future__ import annotations
@@ -16,6 +19,13 @@ from scipy.signal import lfilter
 from . import physio
 
 START_DATE = dt.date(2025, 12, 1)
+VDOT_MEAN = 49.0  # men; women 4 lower (calibrated to running paces)
+VOLUME_KM = 58.0  # median weekly volume (km) of an active week for an athlete with VDOT 50
+HEAT_DRIFT = 0.0018  # extra drift per hour for each °C of air temperature above 12 °C
+HR_SCALE = 0.93  # heart-rate reserve used at a given share of VO2 reserve
+CADENCE_BASE = 172.0  # steps per minute at 3.0 m/s
+TEMP_WRIST = (0.55, 13.0, 2.0)  # device temperature = a * air + b, plus c once the watch has warmed up
+DECOUPLING_NOISE = 0.14  # run-to-run noise in heart-rate drift (fraction over the run, scaled by 1/sqrt(hours))
 DAYS = 365
 # Monthly mean air temperature (°C): Tokyo-like and Bangkok-like
 TEMP_JP = [6.0, 7.0, 10.0, 15.0, 19.0, 22.0, 26.0, 27.0, 24.0, 18.0, 13.0, 8.0]
@@ -27,7 +37,9 @@ WATCHES = {
     "suunto": (["Race S", "Suunto 9 Peak"], 0.05),
     "apple": (["Apple Watch"], 0.03),
 }
-FREQ_LABEL = {2: "1-2", 3: "3-4", 4: "3-4", 5: "5-6", 6: "5-6", 7: "7"}
+# Weekday shares of runs (Monday first) and local start hours, from the calibration aggregates
+WEEKDAY_W = np.array([0.099, 0.140, 0.169, 0.131, 0.134, 0.166, 0.160])
+PB_TYPO_RATE = {"pb_5k_sec": 0.17, "pb_10k_sec": 0.19, "pb_half_sec": 0.07, "pb_full_sec": 0.0}
 
 
 @dataclass
@@ -54,6 +66,18 @@ class Truth:
     hrv_base: float
     weight_kg: float
     height_cm: float
+    active_from: int = 0
+    active_days: int = 365
+    run_days: tuple = ()
+    long_day: int = 6
+    interval_day: int = 1
+    tempo_day: int = 3
+    rhr_noise: float = 3.0
+    sleep_offset: float = 0.0
+    sleep_device: bool = True
+    rhr_device: bool = True
+    profile_filled: bool = True
+    pb_fill: float = 0.14
     pb_typo: bool = False
     pb_typo_field: str | None = None
 
@@ -78,31 +102,53 @@ def _athlete_rng(seed: int, index: int) -> np.random.Generator:
 
 
 def draw_truth(rng: np.random.Generator, index: int) -> Truth:
-    gender = "male" if rng.random() < 0.76 else "female"
-    age = int(np.clip(rng.normal(43, 10), 20, 72))
-    country = rng.choice(["JP", "TH", "ID", "US"], p=[0.88, 0.07, 0.03, 0.02])
-    vdot = float(np.clip(rng.normal(43 if gender == "male" else 39, 6.5) - 0.12 * max(0, age - 45), 27, 68))
-    runs = int(np.clip(round(rng.normal(4.2, 1.2)), 2, 7))
-    weekly = float(np.clip(np.exp(rng.normal(np.log(18 + 1.6 * (vdot - 30) + 3 * runs), 0.25)), 8, 130))
+    gender = "male" if rng.random() < 0.89 else "female"
+    age = int(np.clip(rng.normal(51, 9), 22, 75))
+    country = rng.choice(["JP", "TH", "US"], p=[0.97, 0.02, 0.01])
+    vdot = float(np.clip(rng.normal(VDOT_MEAN if gender == "male" else VDOT_MEAN - 4, 9.0) - 0.15 * max(0, age - 50), 28, 70))
+    weekly = float(np.clip(VOLUME_KM * np.exp(0.02 * (vdot - 50) + rng.normal(0, 0.5)), 6, 160))
+    # Runners who run more mostly run more often, not longer
+    runs = int(np.clip(round(1.0 + weekly / 15 + rng.normal(0, 1.0)), 2, 7))
     # Durability (z-score) is partly explained by training volume, partly individual
     durability = float(0.45 * (np.log(weekly) - np.log(40)) / 0.5 + np.sqrt(1 - 0.45**2) * rng.normal())
-    drift = float(np.clip(0.045 - 0.016 * durability + rng.normal(0, 0.006), 0.004, 0.11))
+    drift = float(np.clip(0.038 - 0.032 * durability + rng.normal(0, 0.02), 0.0, 0.15))
     gap = float(np.clip(0.045 - 0.032 * durability + rng.normal(0, 0.018), -0.03, 0.30))
-    hr_max = float(np.clip(208 - 0.7 * age + rng.normal(0, 7), 155, 205))
-    hr_rest = float(np.clip(rng.normal(60 - 0.35 * (vdot - 42), 5.5), 38, 80))
+    hr_max = float(np.clip(200 - 0.3 * age + rng.normal(0, 10), 155, 212))
+    hr_rest = float(np.clip(rng.normal(48.5 - 0.35 * (vdot - 50), 8.0), 34, 82))
     watch = rng.choice(list(WATCHES), p=[w[1] for w in WATCHES.values()])
-    height = float(rng.normal(171, 6) if gender == "male" else rng.normal(158, 5.5))
-    bmi = float(np.clip(rng.normal(22.6 - 0.08 * (vdot - 42), 1.6), 17.5, 30))
+    height = float(rng.normal(171, 5.5) if gender == "male" else rng.normal(158, 5))
+    bmi = float(np.clip(rng.normal((21.2 if gender == "male" else 19.2) - 0.08 * (vdot - 50), 1.5), 16.5, 30))
+    # Active period: most athletes use the app for a few months only, some all year
+    weeks = int(rng.integers(8, 18)) if rng.random() < 0.62 else int(rng.integers(28, 53))
+    weeks = max(weeks, int(np.ceil(22 / (runs * 0.85))))
+    active_days = min(DAYS, weeks * 7)
+    active_from = int(rng.integers(0, DAYS - active_days + 1))
+    # Fixed weekly pattern: the long run on a weekend day, the other days weighted like the real weekday shares
+    long_day = 6 if rng.random() < 0.5 else 5
+    others = [d for d in range(7) if d != long_day]
+    w = WEEKDAY_W[others] / WEEKDAY_W[others].sum()
+    rest = rng.choice(others, size=runs - 1, replace=False, p=w) if runs > 1 else []
+    run_days = tuple(sorted([long_day, *[int(d) for d in rest]]))
+    weekdays = [d for d in run_days if d < 5]
+    interval_day = min(weekdays, key=lambda d: abs(d - 1.5)) if weekdays else -1
+    tempo_day = max(weekdays, key=lambda d: d) if len(weekdays) >= 2 else -1
     return Truth(
         athlete_id=f"S{index + 1:04d}", gender=gender, birth_year=2026 - age, country=str(country),
         true_vdot=round(vdot, 2), durability=round(durability, 3), drift_rate_per_h=round(drift, 4),
         marathon_gap=round(gap, 4), hr_max=round(hr_max, 1), hr_rest=round(hr_rest, 1),
-        heat_sensitivity=round(float(np.clip(rng.normal(0.65, 0.25), 0.1, 1.4)), 3),
+        heat_sensitivity=round(float(np.clip(rng.normal(0.35, 0.2), 0.0, 1.0)), 3),
         weekly_km=round(weekly, 1), runs_per_week=runs, hilliness=float(rng.beta(2, 4)),
-        cadence_offset=float(rng.normal(0, 6)), watch=str(watch),
+        cadence_offset=float(rng.normal(0, 10)), watch=str(watch),
         product=str(rng.choice(WATCHES[str(watch)][0])), has_power=bool(rng.random() < 0.3),
-        morning_runner=bool(rng.random() < 0.62), hrv_base=float(np.clip(rng.normal(55 + 0.6 * (vdot - 42), 12), 20, 110)),
+        morning_runner=bool(rng.random() < 0.55),
+        hrv_base=float(np.clip(np.exp(rng.normal(np.log(58) + 0.01 * (vdot - 50), 0.35)), 15, 180)),
         weight_kg=round(bmi * (height / 100) ** 2, 1), height_cm=round(height, 1),
+        active_from=active_from, active_days=active_days, run_days=run_days, long_day=long_day,
+        interval_day=int(interval_day), tempo_day=int(tempo_day),
+        rhr_noise=float(np.clip(np.exp(rng.normal(np.log(3.5), 0.75)), 1.0, 16.0)),
+        sleep_offset=float(rng.normal(0, 0.35)), sleep_device=bool(rng.random() < 0.80),
+        rhr_device=bool(rng.random() < 0.97), profile_filled=bool(rng.random() < 0.62),
+        pb_fill=float(np.clip(0.12 * np.exp(0.08 * (vdot - 50)), 0.03, 0.6)),
     )
 
 
@@ -137,15 +183,16 @@ def build_run(t: Truth, rng: np.random.Generator, kind: str, plan: dict, air_c: 
     easy = float(physio.speed_at_fraction(vdot, 0.66))
     segs = []  # (distance, effort_speed, lap_intensity, shape_k)
     if kind == "interval":
-        segs.append((2000.0, easy, "warmup", 0.0))
-        rep_v = float(physio.speed_at_fraction(vdot, 0.98 if plan["rep_m"] >= 1000 else 1.04))
-        # Reps slow down through the session; less durable athletes fade more
-        fade_per_rep = max(-0.002, 0.004 - 0.003 * t.durability + rng.normal(0, 0.005))
+        segs.append((float(rng.uniform(1000, 3000)), easy, "warmup", 0.0))
+        rest_v = easy * float(rng.uniform(0.2, 0.8))  # recoveries: from standing or walking to a slow jog
+        rep_v = float(physio.speed_at_fraction(vdot, 0.98 if plan["rep_m"] >= 1000 else (1.04 if plan["rep_m"] >= 400 else 1.10)))
+        # Most runners speed up through the reps (negative fade); less durable athletes slow down more
+        fade_per_rep = -0.0045 - 0.002 * t.durability + rng.normal(0, 0.014)
         for r in range(plan["reps"]):
             segs.append((float(plan["rep_m"]), rep_v * (1 - fade_per_rep * r), "active", 0.0))
             if r < plan["reps"] - 1:
-                segs.append((plan["rec_s"] * easy * 0.8, easy * 0.8, "rest", 0.0))
-        segs.append((1500.0, easy, "cooldown", 0.0))
+                segs.append((plan["rec_s"] * rest_v, rest_v, "rest", 0.0))
+        segs.append((float(rng.uniform(500, 1500)), easy, "cooldown", 0.0))
     elif kind == "tempo":
         segs.append((2000.0, easy, "warmup", 0.0))
         segs.append((plan["km"] * 1000.0, float(physio.speed_at_fraction(vdot, 0.86)), "active", 0.0))
@@ -157,7 +204,7 @@ def build_run(t: Truth, rng: np.random.Generator, kind: str, plan: dict, air_c: 
         segs.append((d, d / secs, "active", k))
     else:
         frac = 0.70 if kind == "long" else 0.66
-        segs.append((plan["km"] * 1000.0, float(physio.speed_at_fraction(vdot, frac)) * float(rng.normal(1, 0.03)), "active", 0.0))
+        segs.append((plan["km"] * 1000.0, float(physio.speed_at_fraction(vdot, frac)) * float(rng.normal(1, 0.08)), "active", 0.0))
 
     speed_parts, effort_parts, lap_marks = [], [], []
     for dist, v, intensity, k in segs:
@@ -189,10 +236,14 @@ def build_run(t: Truth, rng: np.random.Generator, kind: str, plan: dict, air_c: 
 
     # Heart rate: steady state from effort, drift over time (durability), heat, poor sleep, lag, noise
     hours = np.arange(n) / 3600.0
-    steady = t.hr_rest + physio.hrr_fraction(v_eff, vdot) * (t.hr_max - t.hr_rest)
+    steady = t.hr_rest + HR_SCALE * physio.hrr_fraction(v_eff, vdot) * (t.hr_max - t.hr_rest)
     # Drift varies from run to run and is larger on warm days (heat is a confounder of durability)
-    drift = max(0.0, t.drift_rate_per_h * rng.normal(1, 0.4) + 0.0015 * max(0.0, air_c - 15) + 0.004 * max(0.0, sleep_debt_h))
-    steady = steady * (1 + drift * hours)
+    drift = max(0.0, t.drift_rate_per_h * rng.normal(1, 0.4) + HEAT_DRIFT * (air_c - 12) + 0.004 * max(0.0, sleep_debt_h))
+    if kind == "interval":  # heart rate climbs rep after rep
+        drift += max(0.0, rng.normal(0.25, 0.1))
+    tau = np.arange(n) / max(n - 1, 1)
+    shift = rng.normal(0, DECOUPLING_NOISE / np.sqrt(max(n / 3600.0, 0.25)))
+    steady = steady * (1 + drift * hours + shift * tau)
     steady += t.heat_sensitivity * max(0.0, air_c - 15) + 1.5 * max(0.0, sleep_debt_h)
     steady += rng.normal(0, 2.0)  # day-to-day form
     # First-order lag (time constant 25 s), starting from a warm-up heart rate
@@ -200,10 +251,10 @@ def build_run(t: Truth, rng: np.random.Generator, kind: str, plan: dict, air_c: 
     hr, _ = lfilter([a], [1.0, -(1 - a)], steady, zi=[(1 - a) * (t.hr_rest + 25)])
     hr = np.minimum(hr + rng.normal(0, 1.5, n), t.hr_max + 2)
 
-    cadence = 158 + 11 * (speed - 2.8) + t.cadence_offset + rng.normal(0, 2.5, n)
+    cadence = CADENCE_BASE + 12 * (speed - 3.0) + t.cadence_offset + rng.normal(0, 2.5, n)
     cadence = np.clip(cadence, 130, 205)
     # Device temperature: starts near air temperature and warms on the wrist
-    temp = air_c + 2 + 4 * (1 - np.exp(-np.arange(n) / 600.0)) + rng.normal(0, 0.3, n)
+    temp = TEMP_WRIST[0] * air_c + TEMP_WRIST[1] + TEMP_WRIST[2] * (1 - np.exp(-np.arange(n) / 600.0)) + rng.normal(0, 0.3, n)
     power = None
     if t.has_power:
         power = t.weight_kg * speed * (1.02 + 0.098 * grade) + rng.normal(0, 6, n)
@@ -277,7 +328,7 @@ def summarise(rec: dict, lap_marks: list, kind: str):
         if len(reps) >= 3:
             k = max(1, len(reps) // 3)
             s["fade_index"] = round(float((paces[-k:].mean() - paces[:k].mean()) / paces[:k].mean() * 100), 2)
-    elif n >= 1200:
+    if n >= 1200:
         half = n // 2
         ef = []
         for a, b in ((0, half), (half, n)):
@@ -297,21 +348,24 @@ def _air_temp(t: Truth, day: dt.date, morning: bool, rng) -> float:
 
 
 def _plan_races(t: Truth, rng):
-    """3-6 races a year; marathoners race in the cool season."""
+    """About a third of athletes race in their active period, 1-4 times, mostly half and full marathons."""
     races = []
     marathoner = rng.random() < 0.6
-    n = int(rng.integers(3, 7))
-    for _ in range(n):
-        if marathoner and rng.random() < 0.4:
-            ev = "FULL_MARATHON" if rng.random() < 0.6 else "HALF_MARATHON"
-            month_days = [d for d in range(DAYS) if (START_DATE + dt.timedelta(d)).month in (12, 1, 2, 3, 11)]
-        else:
-            ev = rng.choice(["5000M", "10000M", "HALF_MARATHON"], p=[0.45, 0.35, 0.2])
-            month_days = list(range(DAYS))
-        day = int(rng.choice(month_days))
+    if rng.random() >= 0.32:
+        return races, marathoner
+    n = int(rng.choice([1, 2, 3, 4], p=[0.35, 0.30, 0.20, 0.15]))
+    window = range(t.active_from, t.active_from + t.active_days)
+    for _ in range(n * 3):
+        if len(races) >= n:
+            break
+        ev = str(rng.choice(["FULL_MARATHON", "HALF_MARATHON", "10000M", "5000M"], p=[0.38, 0.50, 0.07, 0.05]))
+        days = [d for d in window if ev not in ("FULL_MARATHON",) or (START_DATE + dt.timedelta(d)).month in (11, 12, 1, 2, 3)]
+        if not days:
+            continue
+        day = int(rng.choice(days))
         day += (6 - (START_DATE + dt.timedelta(day)).weekday()) % 7  # move to a Sunday
-        if day < DAYS and all(abs(day - r[0]) > 20 for r in races):
-            races.append((day, str(ev)))
+        if day in window and all(abs(day - r[0]) > 20 for r in races):
+            races.append((day, ev))
     return sorted(races), marathoner
 
 
@@ -332,13 +386,13 @@ def generate_athlete(seed: int, index: int, tables: Tables, with_records: bool =
     sleep_debt = 0.0
     weight = t.weight_kg
 
-    for day in range(DAYS):
+    for day in range(t.active_from, t.active_from + t.active_days):
         date = START_DATE + dt.timedelta(day)
         wd = date.weekday()
         # ---- sleep (night before) and morning metrics
-        has_sleep = rng.random() < (0.85 if t.watch == "garmin" else 0.6)
+        has_sleep = t.sleep_device and rng.random() < 0.9
         recent = sum(load[-3:]) / 3 if load else 0.0
-        sleep_h = float(np.clip(rng.normal(6.7 - (0.4 if wd < 5 else -0.3), 0.75), 3.5, 10))
+        sleep_h = float(np.clip(rng.normal((6.15 if wd < 5 else 6.75) + t.sleep_offset, 1.1), 3.0, 10.5))
         sleep_debt = 0.7 * sleep_debt + max(0.0, 7 - sleep_h) * 0.5
         if has_sleep:
             dur = sleep_h * 3600
@@ -352,8 +406,8 @@ def generate_athlete(seed: int, index: int, tables: Tables, with_records: bool =
                 "quality": round(float(np.clip(50 + 8 * (sleep_h - 6) - 0.1 * recent + rng.normal(0, 8), 5, 100))),
                 "nap": False, "duplicated": False,
             })
-        if t.watch in ("garmin", "coros", "polar") and rng.random() < 0.9:
-            rhr = t.hr_rest + 0.05 * recent + 1.2 * sleep_debt + rng.normal(0, 1.8)
+        if t.rhr_device and rng.random() < 0.9:
+            rhr = t.hr_rest + 0.05 * recent + 1.2 * sleep_debt + rng.normal(0, t.rhr_noise)
             tables.hr_metrics.append({
                 "record_id": f"{aid}-HR{day:03d}", "athlete_id": aid, "source": t.watch,
                 "measured_at": dt.datetime.combine(date, dt.time(7, 0)) - dt.timedelta(hours=tz),
@@ -373,24 +427,25 @@ def generate_athlete(seed: int, index: int, tables: Tables, with_records: bool =
         # ---- what to run today
         kind, plan = None, {}
         week_factor = 0.6 if any(0 < r - day <= 7 for r in race_days) else 1.0
-        days_run = {2: (2, 6), 3: (1, 3, 6), 4: (1, 3, 4, 6), 5: (0, 1, 3, 4, 6), 6: (0, 1, 2, 3, 4, 6), 7: tuple(range(7))}[t.runs_per_week]
         if day in race_days:
             kind = "race"
-        elif day not in breaks and wd in days_run and rng.random() < 0.9:
+        elif day not in breaks and wd in t.run_days and rng.random() < 0.88:
             w = t.weekly_km * week_factor
-            if wd == 6:
-                kind, plan = "long", {"km": float(np.clip(0.3 * w, 8, 32) * rng.normal(1, 0.08))}
-            elif wd == 1 and t.runs_per_week >= 4:
-                rep_m = int(rng.choice([400, 800, 1000, 1000, 1600]))
-                kind, plan = "interval", {"rep_m": rep_m, "reps": int(np.clip(round(6000 / rep_m * rng.normal(1, 0.2)), 3, 16)),
+            n_easy = max(1, t.runs_per_week - 1)
+            if wd == t.long_day:
+                kind, plan = "long", {"km": float(np.clip(0.25 * w, 5, 25) * rng.normal(1, 0.15))}
+            elif wd == t.interval_day and rng.random() < (0.5 if t.runs_per_week >= 4 else 0.2):
+                rep_m = int(rng.choice([100, 200, 300, 400, 800, 1000, 1600, 2000], p=[0.08, 0.10, 0.10, 0.17, 0.12, 0.20, 0.11, 0.12]))
+                reps = np.exp(rng.normal(np.log(4.5), 0.45)) * (1.5 if rep_m <= 300 else 1.0)
+                kind, plan = "interval", {"rep_m": rep_m, "reps": int(np.clip(round(reps), 2, 20)),
                                           "rec_s": int(rng.choice([60, 90, 120]))}
-            elif wd == 3 and t.runs_per_week >= 5:
+            elif wd == t.tempo_day and t.runs_per_week >= 5 and rng.random() < 0.25:
                 kind, plan = "tempo", {"km": float(np.clip(0.12 * w, 3, 12))}
             else:
-                n_quality = int(t.runs_per_week >= 4) + int(t.runs_per_week >= 5)
-                n_easy = max(1, t.runs_per_week - 1 - n_quality)
-                easy_km = (0.7 * w - 9.0 * n_quality) / n_easy
-                kind, plan = "easy", {"km": float(np.clip(easy_km * rng.normal(1, 0.15), 3, 14))}
+                easy_km = 0.5 * w / n_easy
+                if rng.random() < 0.20:  # short shake-out runs
+                    easy_km = float(rng.uniform(1.5, 4.0))
+                kind, plan = "easy", {"km": float(np.clip(easy_km * np.exp(rng.normal(0, 0.45)), 1.5, 20))}
         if kind is None:
             load.append(0.0)
             if rng.random() < 0.08:  # occasional cross-training without a FIT file
@@ -407,7 +462,13 @@ def generate_athlete(seed: int, index: int, tables: Tables, with_records: bool =
         sess, laps = summarise(rec, marks, kind)
         run_no += 1
         act_id = f"{aid}-{run_no:04d}"
-        local = dt.datetime.combine(date, dt.time(7 if kind == "race" else (6 if morning else 18), 0)) + dt.timedelta(minutes=float(rng.normal(20, 20)))
+        if kind == "race":
+            hour = 7.5 + rng.normal(0, 0.5)
+        elif rng.random() < (0.35 if wd >= 5 else 0.15):  # daytime runs, mostly at weekends
+            hour = rng.normal(11.5, 2.0)
+        else:
+            hour = rng.normal(6.8, 1.3) if morning else rng.normal(18.0, 1.5)
+        local = dt.datetime.combine(date, dt.time(0, 0)) + dt.timedelta(hours=float(np.clip(hour, 3.0, 23.5)))
         start = local - dt.timedelta(hours=tz)
         load.append(sess["duration_s"] / 60 * (1.6 if kind in ("interval", "tempo", "race") else 1.0))
 
@@ -474,34 +535,37 @@ def _activity_row(aid, act_id, t, typ, start, sess, rec, kind, rng, sleep_h, air
 
 
 def _athlete_row(t: Truth, rng, best: dict, marathoner: bool) -> dict:
-    """Self-reported profile: personal bests are older or newer than this year's races, some missing, some mistyped."""
+    """Self-reported profile: often incomplete; personal bests mostly missing, faster athletes report more, some mistyped."""
     pbs = {}
-    for col, ev, p_missing in (("pb_5k_sec", "5000M", 0.35), ("pb_10k_sec", "10000M", 0.35),
-                               ("pb_half_sec", "HALF_MARATHON", 0.4), ("pb_full_sec", "FULL_MARATHON", 0.15 if marathoner else 0.85)):
-        if rng.random() < p_missing:
+    for col, ev in (("pb_5k_sec", "5000M"), ("pb_10k_sec", "10000M"), ("pb_half_sec", "HALF_MARATHON"), ("pb_full_sec", "FULL_MARATHON")):
+        if rng.random() >= t.pb_fill:
             pbs[col] = None
             continue
         model = race_seconds(t, ev, rng, 10.0) * float(rng.uniform(0.97, 1.03))
         pbs[col] = round(min(model, best.get(ev, 1e9)))
-    filled = [k for k, v in pbs.items() if v]
-    if filled and rng.random() < 0.05:  # typing error: minutes:seconds entered as hours:minutes
-        k = str(rng.choice(filled))
-        pbs[k] = pbs[k] * 60
-        t.pb_typo, t.pb_typo_field = True, k
+        if rng.random() < PB_TYPO_RATE[col] and not t.pb_typo:  # typing error: minutes:seconds entered as hours:minutes
+            pbs[col] = pbs[col] * 60
+            t.pb_typo, t.pb_typo_field = True, col
     goals = []
-    if marathoner:
+    if marathoner and rng.random() < 0.5:
         goals.append({"event": "FULL_MARATHON", "record_sec": round(race_seconds(t, "FULL_MARATHON", rng, 10.0) * 0.96)})
-    if rng.random() < 0.5:
+    if rng.random() < 0.3:
         goals.append({"event": "HALF_MARATHON", "record_sec": round(race_seconds(t, "HALF_MARATHON", rng, 10.0) * 0.97)})
     past = []
-    if marathoner:
-        for y in sorted(rng.choice([2021, 2022, 2023, 2024, 2025], size=int(rng.integers(0, 4)), replace=False)):
+    if marathoner and t.profile_filled:
+        for y in sorted(rng.choice([2021, 2022, 2023, 2024, 2025], size=int(rng.integers(0, 3)), replace=False)):
             past.append({"year": int(y), "record_sec": round(race_seconds(t, "FULL_MARATHON", rng, 10.0) * float(rng.uniform(0.98, 1.08)))})
+    filled = t.profile_filled
+    freq = None
+    if rng.random() < 0.71:
+        freq = "ALMOST_EVERY_DAY" if t.runs_per_week >= 5 else "ABOUT_2_3_DAYS_A_WEEK"
     signed = dt.datetime(2024, 1, 1) + dt.timedelta(days=int(rng.integers(0, 600)))
     return {
-        "athlete_id": t.athlete_id, "user_type": "athlete", "gender": t.gender, "birth_year": t.birth_year,
-        "height_cm": t.height_cm, "weight_kg": t.weight_kg, "body_fat_pct": None, "country": t.country,
-        "watch_manufacturer": t.watch, "training_frequency": FREQ_LABEL[t.runs_per_week], **pbs,
+        "athlete_id": t.athlete_id, "user_type": "athlete", "gender": t.gender if filled else None,
+        "birth_year": t.birth_year if filled else None, "height_cm": t.height_cm if filled else None,
+        "weight_kg": t.weight_kg if filled else None, "body_fat_pct": None,
+        "country": t.country if filled and rng.random() < 0.88 else None,
+        "watch_manufacturer": t.watch if rng.random() < 0.04 else None, "training_frequency": freq, **pbs,
         "goals": goals, "past_races": past, "signed_up_at": signed, "updated_at": dt.datetime(2026, 11, 30),
     }
 
