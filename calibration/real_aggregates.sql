@@ -40,7 +40,7 @@ INSERT out_rows
 SELECT 'athletes', CONCAT('watch=', IFNULL(LOWER(a.watch_manufacturer), 'null')), 'share',
   COUNT(*) / SUM(COUNT(*)) OVER (), COUNT(*)
 FROM `ekidenai-research.ekidenai_research.athletes` a JOIN ath USING (athlete_id)
-GROUP BY LOWER(a.watch_manufacturer);
+GROUP BY 2;
 
 INSERT out_rows
 SELECT 'athletes', CONCAT('training_frequency=', IFNULL(a.training_frequency, 'null')), 'share',
